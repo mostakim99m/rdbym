@@ -8,6 +8,11 @@ on:
         required: true
         default: '60'
 
+# Only one VM at a time, so the "gh-rdp" name is always free
+concurrency:
+  group: windows-rdp
+  cancel-in-progress: false
+
 jobs:
   rdp:
     runs-on: windows-latest
@@ -152,7 +157,7 @@ jobs:
           $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
           if (-not (Test-Path $tsExe)) { $tsExe = "tailscale" }
 
-          & $tsExe up --authkey="$env:TAILSCALE_AUTH_KEY" --hostname="gh-rdp-${{ github.run_id }}" --accept-routes
+          & $tsExe up --authkey="$env:TAILSCALE_AUTH_KEY" --hostname="gh-rdp" --accept-routes
           Start-Sleep -Seconds 5
           $tsIp = (& $tsExe ip -4 | Select-Object -First 1).Trim()
 
@@ -160,6 +165,11 @@ jobs:
           $minutes = [Math]::Min([int]$env:DURATION_MINUTES, 300)
 
           Write-Host "========================================"
+          $tsName = (& $tsExe status --json | ConvertFrom-Json).Self.DNSName.TrimEnd(".")
+          Write-Host "RDP computer:     $tsName"
+          if (($tsName -split "\.")[0] -ne "gh-rdp") {
+            Write-Host "::warning::Name gh-rdp was taken. Remove old gh-rdp devices in the Tailscale admin console."
+          }
           Write-Host "RDP Tailscale IP: $tsIp"
           Write-Host "Username:         runneradmin"
           Write-Host "Password:         (Your RDP_PASSWORD secret)"
@@ -228,3 +238,13 @@ jobs:
         with:
           path: C:\profile-backup
           key: win-profile-v2-${{ github.run_id }}
+
+      # With an ephemeral auth key, logout removes this device and frees the name
+      - name: Log Out of Tailscale
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
+          if (Test-Path $tsExe) { & $tsExe logout }
+          exit 0
