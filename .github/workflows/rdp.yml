@@ -49,6 +49,99 @@ jobs:
           # robocopy exit codes 1-7 also mean success, so exit 0
           exit 0
 
+      - name: Dark Theme & Disable Unneeded Apps
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = "SilentlyContinue"
+
+          function Set-Dword($key, $name, $value) {
+            reg add $key /v $name /t REG_DWORD /d $value /f | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "::warning::Could not set $name" }
+          }
+
+          # Dark theme for apps, taskbar and Start menu
+          $theme = "HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+          Set-Dword $theme "AppsUseLightTheme" 0
+          Set-Dword $theme "SystemUsesLightTheme" 0
+
+          # Do not open Server Manager or the privacy screen at logon
+          Set-Dword "HKCU\Software\Microsoft\ServerManager" "DoNotOpenServerManagerAtLogon" 1
+          Get-ScheduledTask -TaskName "ServerManager" | Disable-ScheduledTask | Out-Null
+          Set-Dword "HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE" "DisablePrivacyExperience" 1
+
+          # Stop Edge from preloading or staying in the background
+          $edge = "HKLM\SOFTWARE\Policies\Microsoft\Edge"
+          Set-Dword $edge "StartupBoostEnabled" 0
+          Set-Dword $edge "BackgroundModeEnabled" 0
+          Set-Dword $edge "HideFirstRunExperience" 1
+
+          # Remove OneDrive, Teams and Edge from startup
+          $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          foreach ($pattern in "OneDrive*", "*Teams*", "MicrosoftEdgeAutoLaunch*") {
+            Remove-ItemProperty -Path $runKey -Name $pattern
+          }
+
+          # Apps to close now (add or remove as needed)
+          $apps = @("ServerManager", "OneDrive", "Teams", "ms-teams", "msedge")
+          Get-Process -Name $apps | Stop-Process -Force
+
+          # Services to stop (remove a line if you need that service)
+          $services = @(
+            "docker",      # Docker
+            "W3SVC",       # IIS web server
+            "Spooler",     # Printing
+            "DiagTrack"    # Telemetry
+          )
+          foreach ($name in $services) {
+            if (Get-Service -Name $name) {
+              Set-Service -Name $name -StartupType Disabled
+              Stop-Service -Name $name -Force -NoWait
+              Write-Host "Stopping service: $name"
+            }
+          }
+          exit 0
+
+      - name: Create Safe Exit Shortcut
+        continue-on-error: true
+        run: |
+          $desktop = "C:\Users\runneradmin\Desktop"
+          New-Item -ItemType Directory -Force -Path $desktop | Out-Null
+
+          $bat = @(
+            '@echo off',
+            'title Safe Exit',
+            'color 0A',
+            'echo This will save your profile and shut down this VM.',
+            'echo Save your open work first. Browsers will be closed.',
+            'echo.',
+            'choice /C YN /M "Save and exit now"',
+            'if errorlevel 2 exit /b',
+            'echo.',
+            'echo Closing browsers...',
+            'taskkill /IM chrome.exe >nul 2>&1',
+            'taskkill /IM msedge.exe >nul 2>&1',
+            'taskkill /IM firefox.exe >nul 2>&1',
+            'timeout /t 5 /nobreak >nul',
+            'if not exist "C:\persist" mkdir "C:\persist"',
+            'echo stop> "C:\persist\STOP.txt"',
+            'if errorlevel 1 goto failed',
+            'echo Waiting for the workflow to pick up the signal...',
+            'timeout /t 10 /nobreak >nul',
+            'if exist "C:\persist\STOP.txt" goto failed',
+            'echo.',
+            'echo Signal received. Your profile is being saved.',
+            'echo Do not open any apps. RDP will disconnect by itself when done.',
+            'pause',
+            'exit /b',
+            ':failed',
+            'echo.',
+            'echo The workflow did not respond. Check the run on GitHub.',
+            'pause'
+          )
+          Set-Content -Path "$desktop\Safe Exit.bat" -Value $bat -Encoding ascii
+          Write-Host "Created: $desktop\Safe Exit.bat"
+
       - name: Connect Tailscale & Keep Alive
         env:
           TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
@@ -71,6 +164,7 @@ jobs:
           Write-Host "Username:         runneradmin"
           Write-Host "Password:         (Your RDP_PASSWORD secret)"
           Write-Host "Duration:         $minutes minutes"
+          Write-Host "Safe exit:        Run Safe Exit.bat on the Desktop"
           Write-Host "STOP signal:      New-Item C:\persist\STOP.txt -Force"
           Write-Host "========================================"
 
