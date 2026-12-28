@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       duration_minutes:
-        description: 'কত মিনিট চালু থাকবে (সর্বোচ্চ ৩৬০)'
+        description: 'কত মিনিট চালু থাকবে (সর্বোচ্চ ৩০০)'
         required: true
         default: '60'
 
@@ -21,48 +21,63 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:\profile-backup
-          key: win-profile-runneradmin-${{ github.run_id }}
+          key: win-profile-v2-${{ github.run_id }}
           restore-keys: |
-            win-profile-runneradmin-
+            win-profile-v2-
 
       - name: Enable RDP & Set Password
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          net user runneradmin "${{ secrets.RDP_PASSWORD }}"
+          net user runneradmin "$env:RDP_PASSWORD"
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -name "UserAuthentication" -Value 1
           New-Item -ItemType Directory -Force -Path "C:\persist" | Out-Null
 
       - name: Apply Restored User Profile
+        timeout-minutes: 15
         run: |
           $src = "C:\profile-backup\runneradmin"
           $dst = "C:\Users\runneradmin"
           if (Test-Path $src) {
-            robocopy $src $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+            robocopy $src $dst /E /XJ /R:0 /W:0 /MT:16 /NFL /NDL /NP
+            if ($LASTEXITCODE -ge 8) { Write-Host "::warning::Some files were not restored" }
+          } else {
+            Write-Host "No saved profile found, starting fresh."
           }
+          # robocopy 1-7 মানেও সফল, তাই exit 0
+          exit 0
 
       - name: Connect Tailscale & Keep Alive
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          DURATION_MINUTES: ${{ github.event.inputs.duration_minutes }}
         run: |
           winget install --id Tailscale.Tailscale -e --accept-source-agreements --accept-package-agreements --silent
           $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
           $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
           if (-not (Test-Path $tsExe)) { $tsExe = "tailscale" }
 
-          & $tsExe up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="gh-rdp-${{ github.run_id }}" --accept-routes
+          & $tsExe up --authkey="$env:TAILSCALE_AUTH_KEY" --hostname="gh-rdp-${{ github.run_id }}" --accept-routes
           Start-Sleep -Seconds 5
           $tsIp = (& $tsExe ip -4 | Select-Object -First 1).Trim()
+
+          # প্রোফাইল সেভ করার সময় রাখতে সর্বোচ্চ ৩০০ মিনিট
+          $minutes = [Math]::Min([int]$env:DURATION_MINUTES, 300)
 
           Write-Host "========================================"
           Write-Host "RDP Tailscale IP: $tsIp"
           Write-Host "Username:         runneradmin"
           Write-Host "Password:         (Your RDP_PASSWORD secret)"
+          Write-Host "Duration:         $minutes minutes"
           Write-Host "STOP signal:      New-Item C:\persist\STOP.txt -Force"
           Write-Host "========================================"
 
           $stopFile = "C:\persist\STOP.txt"
           if (Test-Path $stopFile) { Remove-Item $stopFile -Force }
 
-          $deadline = (Get-Date).AddMinutes([int]"${{ github.event.inputs.duration_minutes }}")
+          $deadline = (Get-Date).AddMinutes($minutes)
           while ((Get-Date) -lt $deadline) {
             if (Test-Path $stopFile) {
               Remove-Item $stopFile -Force
@@ -72,25 +87,50 @@ jobs:
             Start-Sleep -Seconds 5
           }
 
-      - name: Stage User Profile & Save Cache
-        if: always()
+      - name: Stage User Profile
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
         run: |
           $src = "C:\Users\runneradmin"
           $dst = "C:\profile-backup\runneradmin"
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
 
-          # Tailscale/RDP/Runner লক বা ভারী ক্যাশ বাদ দিয়ে প্রোফাইল কপি
-          robocopy $src $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS `
-            /XD `
-              "$src\AppData\Local\Temp" `
-              "$src\AppData\Local\Microsoft\Windows\INetCache" `
-              "$src\AppData\Local\Packages" `
-              "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebCache" "GrShaderCache" "ShaderCache" "Crashpad" `
-            | Out-Null
+          # ফাইল যেন লক না থাকে, তাই ব্রাউজার বন্ধ করা
+          Get-Process chrome, msedge, firefox -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
+
+          # যেসব ফোল্ডার সেভ হবে (দরকার মতো যোগ বা বাদ দিন)
+          $folders = @(
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Pictures",
+            "AppData\Roaming",
+            "AppData\Local\Google\Chrome\User Data",
+            "AppData\Local\Microsoft\Edge\User Data"
+          )
+
+          # যেসব ক্যাশ ফোল্ডার বাদ যাবে
+          $skip = @(
+            "Cache", "Code Cache", "GPUCache", "CacheStorage", "Temp",
+            "DawnGraphiteCache", "DawnWebCache",
+            "GrShaderCache", "ShaderCache", "Crashpad"
+          )
+
+          foreach ($f in $folders) {
+            $from = Join-Path $src $f
+            if (-not (Test-Path $from)) { continue }
+            Write-Host "Copying: $f"
+            robocopy $from (Join-Path $dst $f) /E /XJ /R:0 /W:0 /MT:16 /NFL /NDL /NP /XD $skip
+            if ($LASTEXITCODE -ge 8) { Write-Host "::warning::Some files were not copied from $f" }
+          }
+          exit 0
 
       - name: Save User Profile (Cache)
-        if: always()
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
         uses: actions/cache/save@v4
         with:
           path: C:\profile-backup
-          key: win-profile-runneradmin-${{ github.run_id }}
+          key: win-profile-v2-${{ github.run_id }}
