@@ -31,13 +31,9 @@ jobs:
           Expand-Archive -Path "ngrok.zip" -DestinationPath "C:\ngrok" -Force
           C:\ngrok\ngrok.exe config add-authtoken ${{ secrets.NGROK_AUTH_TOKEN }}
 
-      - name: Enable RDP & Create User
+      - name: Enable RDP & Set Password
         run: |
-          net user runneradmin "${{ secrets.RDP_PASSWORD }}" /add /Y 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            net user runneradmin "${{ secrets.RDP_PASSWORD }}"
-          }
-          net localgroup administrators runneradmin /add 2>$null
+          net user runneradmin "${{ secrets.RDP_PASSWORD }}"
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -name "UserAuthentication" -Value 1
