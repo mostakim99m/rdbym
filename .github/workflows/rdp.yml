@@ -107,7 +107,64 @@ jobs:
           }
           exit 0
 
-      - name: Create Safe Exit Shortcut
+      - name: Apply Dark Theme at First Login
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          # A theme only applies fully inside the desktop session,
+          # so this script runs there once, when you connect over RDP
+          $script = @'
+          $done = "$env:LOCALAPPDATA\Temp\dark-theme.done"
+          if (Test-Path $done) { exit }
+
+          # Wait for the desktop to be ready
+          $session = (Get-Process -Id $PID).SessionId
+          for ($i = 0; $i -lt 60; $i++) {
+            if (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session) { break }
+            Start-Sleep -Seconds 1
+          }
+          Start-Sleep -Seconds 3
+
+          # Same as choosing "Windows (dark)" in Settings > Personalization > Themes
+          $theme = "$env:windir\Resources\Themes\dark.theme"
+          if (Test-Path $theme) {
+            Start-Process $theme
+            Start-Sleep -Seconds 6
+            Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
+
+          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+          if (-not (Test-Path $key)) { New-Item $key -Force | Out-Null }
+          Set-ItemProperty $key AppsUseLightTheme 0 -Type DWord
+          Set-ItemProperty $key SystemUsesLightTheme 0 -Type DWord
+
+          # Tell running apps that the theme changed
+          Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);'
+          $result = [UIntPtr]::Zero
+          [void][Win32.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, "ImmersiveColorSet", 2, 3000, [ref]$result)
+
+          # Restart Explorer so the taskbar and Start menu pick it up
+          Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session | Stop-Process -Force
+          Start-Sleep -Seconds 4
+          if (-not (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)) { Start-Process explorer.exe }
+
+          New-Item $done -ItemType File -Force | Out-Null
+          '@
+          Set-Content -Path "C:\persist\dark-theme.ps1" -Value $script -Encoding ascii
+
+          $user = "$env:COMPUTERNAME\runneradmin"
+          $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\persist\dark-theme.ps1"
+
+          # Run at a new logon, and also when RDP joins an existing session
+          $atLogon = New-ScheduledTaskTrigger -AtLogOn -User $user
+          $class = Get-CimClass -Namespace "ROOT\Microsoft\Windows\TaskScheduler" -ClassName "MSFT_TaskSessionStateChangeTrigger"
+          $atConnect = New-CimInstance -CimClass $class -ClientOnly -Property @{ StateChange = [uint32]3; UserId = $user; Enabled = $true }
+
+          $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive
+          Register-ScheduledTask -TaskName "ApplyDarkTheme" -Action $action -Trigger $atLogon, $atConnect -Principal $principal -Force | Out-Null
+          Write-Host "Dark theme will be applied at the first RDP login."
+
+      - name: Create Desktop Shortcuts
         continue-on-error: true
         run: |
           $desktop = "C:\Users\runneradmin\Desktop"
@@ -147,6 +204,30 @@ jobs:
           Set-Content -Path "$desktop\Safe Exit.bat" -Value $bat -Encoding ascii
           Write-Host "Created: $desktop\Safe Exit.bat"
 
+          $extend = @(
+            '@echo off',
+            'title Add 30 Minutes',
+            'color 0B',
+            'choice /C YN /M "Add 30 minutes to this VM"',
+            'if errorlevel 2 exit /b',
+            'echo extend> "C:\persist\EXTEND.txt"',
+            'if errorlevel 1 goto failed',
+            'echo Waiting for the workflow...',
+            'timeout /t 10 /nobreak >nul',
+            'if exist "C:\persist\EXTEND.txt" goto failed',
+            'echo.',
+            'echo Request received. See the popup for the time left.',
+            'pause',
+            'exit /b',
+            ':failed',
+            'echo.',
+            'echo Time was not extended. The workflow did not respond.',
+            'del "C:\persist\EXTEND.txt" >nul 2>&1',
+            'pause'
+          )
+          Set-Content -Path "$desktop\Add 30 Minutes.bat" -Value $extend -Encoding ascii
+          Write-Host "Created: $desktop\Add 30 Minutes.bat"
+
       - name: Connect Tailscale & Keep Alive
         env:
           TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
@@ -175,21 +256,60 @@ jobs:
           Write-Host "Password:         (Your RDP_PASSWORD secret)"
           Write-Host "Duration:         $minutes minutes"
           Write-Host "Safe exit:        Run Safe Exit.bat on the Desktop"
+          Write-Host "More time:        Run Add 30 Minutes.bat on the Desktop"
           Write-Host "STOP signal:      New-Item C:\persist\STOP.txt -Force"
           Write-Host "========================================"
 
           $stopFile = "C:\persist\STOP.txt"
-          if (Test-Path $stopFile) { Remove-Item $stopFile -Force }
+          $extendFile = "C:\persist\EXTEND.txt"
+          Remove-Item $stopFile, $extendFile -Force -ErrorAction SilentlyContinue
 
-          $deadline = (Get-Date).AddMinutes($minutes)
+          # Show a popup in the RDP session
+          function Show-Popup($text) {
+            Write-Host $text
+            try { msg * /TIME:120 $text 2>$null } catch { }
+          }
+
+          $start = Get-Date
+          $maxDeadline = $start.AddMinutes(300)
+          $deadline = $start.AddMinutes($minutes)
+          $warned10 = $minutes -le 10
+          $warned2 = $minutes -le 2
+
           while ((Get-Date) -lt $deadline) {
             if (Test-Path $stopFile) {
               Remove-Item $stopFile -Force
               Write-Host "STOP signal detected. Saving profile..."
               break
             }
+
+            if (Test-Path $extendFile) {
+              Remove-Item $extendFile -Force
+              $newDeadline = $deadline.AddMinutes(30)
+              $note = "Time extended."
+              if ($newDeadline -gt $maxDeadline) {
+                $newDeadline = $maxDeadline
+                $note = "The 300 minute limit is reached, no more time can be added after this."
+              }
+              $deadline = $newDeadline
+              $left = [Math]::Round(($deadline - (Get-Date)).TotalMinutes)
+              $warned10 = $left -le 10
+              $warned2 = $left -le 2
+              Show-Popup "$note About $left minutes left."
+            }
+
+            $remaining = ($deadline - (Get-Date)).TotalMinutes
+            if ($remaining -le 2 -and -not $warned2) {
+              $warned2 = $true
+              $warned10 = $true
+              Show-Popup "2 minutes left. Save your work now, this VM is about to close."
+            } elseif ($remaining -le 10 -and -not $warned10) {
+              $warned10 = $true
+              Show-Popup "10 minutes left. Save your work, or run Add 30 Minutes.bat on the Desktop."
+            }
             Start-Sleep -Seconds 5
           }
+          exit 0
 
       - name: Stage User Profile
         if: ${{ !cancelled() }}
