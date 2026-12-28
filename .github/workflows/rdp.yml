@@ -17,13 +17,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore Persistent Data (Cache)
+      - name: Restore User Profile (Cache)
         uses: actions/cache/restore@v4
         with:
-          path: C:\persist
-          key: windows-rdp-data-${{ github.run_id }}
+          path: C:\profile-backup
+          key: win-profile-runneradmin-${{ github.run_id }}
           restore-keys: |
-            windows-rdp-data-
+            win-profile-runneradmin-
 
       - name: Enable RDP & Set Password
         run: |
@@ -32,6 +32,14 @@ jobs:
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -name "UserAuthentication" -Value 1
           New-Item -ItemType Directory -Force -Path "C:\persist" | Out-Null
+
+      - name: Apply Restored User Profile
+        run: |
+          $src = "C:\profile-backup\runneradmin"
+          $dst = "C:\Users\runneradmin"
+          if (Test-Path $src) {
+            robocopy $src $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+          }
 
       - name: Connect Tailscale & Keep Alive
         run: |
@@ -48,14 +56,41 @@ jobs:
           Write-Host "RDP Tailscale IP: $tsIp"
           Write-Host "Username:         runneradmin"
           Write-Host "Password:         (Your RDP_PASSWORD secret)"
+          Write-Host "STOP signal:      New-Item C:\persist\STOP.txt -Force"
           Write-Host "========================================"
 
-          $seconds = [int]"${{ github.event.inputs.duration_minutes }}" * 60
-          Start-Sleep -Seconds $seconds
+          $stopFile = "C:\persist\STOP.txt"
+          if (Test-Path $stopFile) { Remove-Item $stopFile -Force }
 
-      - name: Save Persistent Data (Cache)
+          $deadline = (Get-Date).AddMinutes([int]"${{ github.event.inputs.duration_minutes }}")
+          while ((Get-Date) -lt $deadline) {
+            if (Test-Path $stopFile) {
+              Remove-Item $stopFile -Force
+              Write-Host "STOP signal detected. Saving profile..."
+              break
+            }
+            Start-Sleep -Seconds 5
+          }
+
+      - name: Stage User Profile & Save Cache
+        if: always()
+        run: |
+          $src = "C:\Users\runneradmin"
+          $dst = "C:\profile-backup\runneradmin"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+
+          # Tailscale/RDP/Runner লক বা ভারী ক্যাশ বাদ দিয়ে প্রোফাইল কপি
+          robocopy $src $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS `
+            /XD `
+              "$src\AppData\Local\Temp" `
+              "$src\AppData\Local\Microsoft\Windows\INetCache" `
+              "$src\AppData\Local\Packages" `
+              "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebCache" "GrShaderCache" "ShaderCache" "Crashpad" `
+            | Out-Null
+
+      - name: Save User Profile (Cache)
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: C:\persist
-          key: windows-rdp-data-${{ github.run_id }}
+          path: C:\profile-backup
+          key: win-profile-runneradmin-${{ github.run_id }}
