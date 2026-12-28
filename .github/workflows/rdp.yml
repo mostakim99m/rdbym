@@ -87,8 +87,26 @@ jobs:
             Remove-ItemProperty -Path $runKey -Name $pattern
           }
 
+          # Remove Service Fabric and Azure Arc tray apps from startup
+          $runKeys = @(
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+            $runKey
+          )
+          foreach ($key in $runKeys) {
+            $item = Get-Item $key
+            if (-not $item) { continue }
+            foreach ($name in $item.GetValueNames()) {
+              if ("$name $($item.GetValue($name))" -match "ServiceFabricLocalClusterManager|AzureArcSysTray") {
+                Remove-ItemProperty -Path $key -Name $name
+                Write-Host "Removed from startup: $name"
+              }
+            }
+          }
+          Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" -Filter "*Service Fabric*" | Remove-Item -Force
+
           # Apps to close now (add or remove as needed)
-          $apps = @("ServerManager", "OneDrive", "Teams", "ms-teams", "msedge")
+          $apps = @("ServerManager", "OneDrive", "Teams", "ms-teams", "msedge", "ServiceFabricLocalClusterManager", "AzureArcSysTray")
           Get-Process -Name $apps | Stop-Process -Force
 
           # Services to stop (remove a line if you need that service)
@@ -149,6 +167,12 @@ jobs:
           if (-not (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)) { Start-Process explorer.exe }
 
           New-Item $done -ItemType File -Force | Out-Null
+
+          # Close tray apps that still started at login (checks for 60 seconds)
+          for ($i = 0; $i -lt 12; $i++) {
+            Get-Process ServiceFabricLocalClusterManager, AzureArcSysTray -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 5
+          }
           '@
           Set-Content -Path "C:\persist\dark-theme.ps1" -Value $script -Encoding ascii
 
@@ -238,7 +262,16 @@ jobs:
           $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
           if (-not (Test-Path $tsExe)) { $tsExe = "tailscale" }
 
-          & $tsExe up --authkey="$env:TAILSCALE_AUTH_KEY" --hostname="gh-rdp" --accept-routes --accept-dns=false
+          # Accepts a normal auth key (tskey-auth-...) or an OAuth client secret (tskey-client-...)
+          $tsKey = "$env:TAILSCALE_AUTH_KEY".Trim()
+          $tsArgs = @("up", "--hostname=gh-rdp", "--accept-routes", "--accept-dns=false")
+          if ($tsKey.StartsWith("tskey-client-")) {
+            # OAuth secrets do not expire, but they need a tag
+            $tsKey = $tsKey.Split("?")[0] + "?ephemeral=true&preauthorized=true"
+            $tsArgs += "--advertise-tags=tag:gh-rdp"
+          }
+          & $tsExe @tsArgs "--auth-key=$tsKey"
+          if ($LASTEXITCODE -ne 0) { throw "Tailscale login failed. Check the TAILSCALE_AUTH_KEY secret and the tag." }
           Start-Sleep -Seconds 5
           $tsIp = (& $tsExe ip -4 | Select-Object -First 1).Trim()
 
