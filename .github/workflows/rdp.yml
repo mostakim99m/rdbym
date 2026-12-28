@@ -238,7 +238,7 @@ jobs:
           $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
           if (-not (Test-Path $tsExe)) { $tsExe = "tailscale" }
 
-          & $tsExe up --authkey="$env:TAILSCALE_AUTH_KEY" --hostname="gh-rdp" --accept-routes
+          & $tsExe up --authkey="$env:TAILSCALE_AUTH_KEY" --hostname="gh-rdp" --accept-routes --accept-dns=false
           Start-Sleep -Seconds 5
           $tsIp = (& $tsExe ip -4 | Select-Object -First 1).Trim()
 
