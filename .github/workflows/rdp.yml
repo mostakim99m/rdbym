@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       duration_minutes:
-        description: 'কত মিনিট চালু থাকবে (সর্বোচ্চ ৩০০)'
+        description: 'How many minutes to keep it running (max 300)'
         required: true
         default: '60'
 
@@ -46,7 +46,7 @@ jobs:
           } else {
             Write-Host "No saved profile found, starting fresh."
           }
-          # robocopy 1-7 মানেও সফল, তাই exit 0
+          # robocopy exit codes 1-7 also mean success, so exit 0
           exit 0
 
       - name: Connect Tailscale & Keep Alive
@@ -63,7 +63,7 @@ jobs:
           Start-Sleep -Seconds 5
           $tsIp = (& $tsExe ip -4 | Select-Object -First 1).Trim()
 
-          # প্রোফাইল সেভ করার সময় রাখতে সর্বোচ্চ ৩০০ মিনিট
+          # Cap at 300 minutes to leave time for saving the profile
           $minutes = [Math]::Min([int]$env:DURATION_MINUTES, 300)
 
           Write-Host "========================================"
@@ -95,12 +95,12 @@ jobs:
           $dst = "C:\profile-backup\runneradmin"
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
 
-          # ফাইল যেন লক না থাকে, তাই ব্রাউজার বন্ধ করা
+          # Close browsers so their files are not locked
           Get-Process chrome, msedge, firefox -ErrorAction SilentlyContinue |
             Stop-Process -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 3
 
-          # যেসব ফোল্ডার সেভ হবে (দরকার মতো যোগ বা বাদ দিন)
+          # Folders to save (add or remove as needed)
           $folders = @(
             "Desktop",
             "Documents",
@@ -111,7 +111,7 @@ jobs:
             "AppData\Local\Microsoft\Edge\User Data"
           )
 
-          # যেসব ক্যাশ ফোল্ডার বাদ যাবে
+          # Cache folders to skip
           $skip = @(
             "Cache", "Code Cache", "GPUCache", "CacheStorage", "Temp",
             "DawnGraphiteCache", "DawnWebCache",
