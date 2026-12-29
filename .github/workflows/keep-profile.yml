@@ -1,0 +1,38 @@
+name: Keep Saved Profile
+
+# GitHub deletes caches that are not used for 7 days.
+# This reads the newest saved profile every 3 days so it is not deleted.
+# It does not start RDP or Tailscale, and it cannot open the encrypted profile.
+
+on:
+  schedule:
+    - cron: '23 20 */3 * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  keep:
+    # Must be Windows with the same path, or the cache will not be found
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Read Saved Profile
+        id: saved
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\profile-cache
+          key: win-profile-v3-keep
+          restore-keys: |
+            win-profile-v3-
+
+      - name: Show Result
+        env:
+          MATCHED: ${{ steps.saved.outputs.cache-matched-key }}
+        run: |
+          if (-not $env:MATCHED) {
+            Write-Host "::error::No saved profile was found."
+            exit 1
+          }
+          Write-Host "Profile is kept: $env:MATCHED"
