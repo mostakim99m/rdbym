@@ -17,10 +17,15 @@ jobs:
   rdp:
     runs-on: windows-latest
     timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write   # needed to delete old caches
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Restore User Profile (Cache)
         id: saved
@@ -534,12 +539,50 @@ jobs:
           exit 0
 
       - name: Save User Profile (Cache)
+        id: save
         if: ${{ !cancelled() && steps.lock.outcome == 'success' }}
         timeout-minutes: 15
         uses: actions/cache/save@v4
         with:
           path: C:\profile-cache
           key: win-profile-v3-${{ github.run_id }}
+
+      # Keeps the 2 newest profiles: the current one and one backup
+      - name: Delete Old Profiles
+        if: ${{ !cancelled() && steps.save.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEW_KEY: win-profile-v3-${{ github.run_id }}
+        run: |
+          function Get-Caches($prefix) {
+            $json = gh cache list --key $prefix --sort created_at --order desc --limit 100 --json id,key
+            if ($LASTEXITCODE -ne 0) { throw "Could not read the cache list." }
+            @($json | ConvertFrom-Json)
+          }
+
+          # Delete nothing unless the new profile is really there
+          $caches = @()
+          for ($i = 0; $i -lt 6; $i++) {
+            $caches = @(Get-Caches "win-profile-v3-")
+            if ($caches.key -contains $env:NEW_KEY) { break }
+            Start-Sleep -Seconds 5
+          }
+          if ($caches.key -notcontains $env:NEW_KEY) { throw "The new profile was not found. Nothing was deleted." }
+
+          $old = @($caches | Select-Object -Skip 2)
+
+          # Old unencrypted profiles go once two encrypted ones exist
+          if ($caches.Count -ge 2) { $old += @(Get-Caches "win-profile-v2-") }
+
+          foreach ($cache in $old) {
+            gh cache delete $cache.id
+            if ($LASTEXITCODE -eq 0) { Write-Host "Deleted: $($cache.key)" }
+          }
+          Write-Host "Old profiles deleted: $($old.Count)"
+          exit 0
 
       # With an ephemeral auth key, logout removes this device and frees the name
       - name: Log Out of Tailscale
