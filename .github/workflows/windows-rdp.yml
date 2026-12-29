@@ -1,0 +1,490 @@
+name: Windows RDP with Tailscale
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'How many minutes to keep it running (max 300)'
+        required: true
+        default: '60'
+
+# Only one VM at a time, so the "gh-rdp" name is always free
+concurrency:
+  group: windows-rdp
+  cancel-in-progress: false
+
+jobs:
+  rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore User Profile (Cache)
+        id: saved
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\profile-cache
+          key: win-profile-v3-${{ github.run_id }}
+          restore-keys: |
+            win-profile-v3-
+
+      # Only used once, to move an old unencrypted profile to the new format
+      - name: Restore Old Unencrypted Profile
+        if: steps.saved.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\profile-backup
+          key: win-profile-v2-${{ github.run_id }}
+          restore-keys: |
+            win-profile-v2-
+
+      # If this step fails, nothing is saved, so the last good profile stays safe
+      - name: Unlock Saved Profile
+        id: unlock
+        env:
+          PROFILE_PASSWORD: ${{ secrets.PROFILE_PASSWORD }}
+        run: |
+          if ("$env:PROFILE_PASSWORD".Length -lt 16) {
+            throw "Add a PROFILE_PASSWORD secret with at least 16 letters and numbers."
+          }
+          $archive = "C:\profile-cache\profile.7z"
+          if (Test-Path $archive) {
+            7z x $archive "-oC:\profile-backup" "-p$env:PROFILE_PASSWORD" -y -bso0 -bsp0
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not unlock the saved profile. Check that PROFILE_PASSWORD has not changed."
+            }
+            Write-Host "Saved profile unlocked."
+          } else {
+            Write-Host "No encrypted profile found yet."
+          }
+          exit 0
+
+      - name: Enable RDP & Set Password
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          net user runneradmin "$env:RDP_PASSWORD"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -name "UserAuthentication" -Value 1
+          New-Item -ItemType Directory -Force -Path "C:\persist" | Out-Null
+
+      - name: Apply Restored User Profile
+        timeout-minutes: 15
+        run: |
+          $src = "C:\profile-backup\runneradmin"
+          $dst = "C:\Users\runneradmin"
+          if (Test-Path $src) {
+            robocopy $src $dst /E /XJ /R:0 /W:0 /MT:16 /NFL /NDL /NP
+            if ($LASTEXITCODE -ge 8) { Write-Host "::warning::Some files were not restored" }
+          } else {
+            Write-Host "No saved profile found, starting fresh."
+          }
+
+          # The encrypted bookmark copy is tied to the old VM and cannot be read here.
+          # Remove it when the plain Bookmarks file exists, so the browser uses that one.
+          foreach ($b in "Google\Chrome", "Microsoft\Edge") {
+            Get-ChildItem "$dst\AppData\Local\$b\User Data\*\Bookmarks" -File -ErrorAction SilentlyContinue | ForEach-Object {
+              Remove-Item (Join-Path $_.DirectoryName "EncryptedBookmarks*") -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          # Show which bookmark files restored (names and sizes only)
+          foreach ($b in "Google\Chrome", "Microsoft\Edge") {
+            Get-ChildItem "$dst\AppData\Local\$b\User Data\*\*Bookmarks" -File -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "Bookmarks restored: $b\$($_.Directory.Name)\$($_.Name) ($($_.Length) bytes)" }
+          }
+          # robocopy exit codes 1-7 also mean success, so exit 0
+          exit 0
+
+      - name: Dark Theme & Disable Unneeded Apps
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = "SilentlyContinue"
+
+          function Set-Dword($key, $name, $value) {
+            reg add $key /v $name /t REG_DWORD /d $value /f | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "::warning::Could not set $name" }
+          }
+
+          # Dark theme for apps, taskbar and Start menu
+          $theme = "HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+          Set-Dword $theme "AppsUseLightTheme" 0
+          Set-Dword $theme "SystemUsesLightTheme" 0
+
+          # Do not open Server Manager or the privacy screen at logon
+          Set-Dword "HKCU\Software\Microsoft\ServerManager" "DoNotOpenServerManagerAtLogon" 1
+          Get-ScheduledTask -TaskName "ServerManager" | Disable-ScheduledTask | Out-Null
+          Set-Dword "HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE" "DisablePrivacyExperience" 1
+
+          # Stop Edge from preloading or staying in the background
+          $edge = "HKLM\SOFTWARE\Policies\Microsoft\Edge"
+          Set-Dword $edge "StartupBoostEnabled" 0
+          Set-Dword $edge "BackgroundModeEnabled" 0
+          Set-Dword $edge "HideFirstRunExperience" 1
+
+          # Remove OneDrive, Teams and Edge from startup
+          $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          foreach ($pattern in "OneDrive*", "*Teams*", "MicrosoftEdgeAutoLaunch*") {
+            Remove-ItemProperty -Path $runKey -Name $pattern
+          }
+
+          # Remove Service Fabric and Azure Arc tray apps from startup
+          $runKeys = @(
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+            $runKey
+          )
+          foreach ($key in $runKeys) {
+            $item = Get-Item $key
+            if (-not $item) { continue }
+            foreach ($name in $item.GetValueNames()) {
+              if ("$name $($item.GetValue($name))" -match "ServiceFabricLocalClusterManager|AzureArcSysTray") {
+                Remove-ItemProperty -Path $key -Name $name
+                Write-Host "Removed from startup: $name"
+              }
+            }
+          }
+          Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" -Filter "*Service Fabric*" | Remove-Item -Force
+
+          # Apps to close now (add or remove as needed)
+          $apps = @("ServerManager", "OneDrive", "Teams", "ms-teams", "msedge", "ServiceFabricLocalClusterManager", "AzureArcSysTray")
+          Get-Process -Name $apps | Stop-Process -Force
+
+          # Services to stop (remove a line if you need that service)
+          $services = @(
+            "docker",      # Docker
+            "W3SVC",       # IIS web server
+            "Spooler",     # Printing
+            "DiagTrack"    # Telemetry
+          )
+          foreach ($name in $services) {
+            if (Get-Service -Name $name) {
+              Set-Service -Name $name -StartupType Disabled
+              Stop-Service -Name $name -Force -NoWait
+              Write-Host "Stopping service: $name"
+            }
+          }
+          exit 0
+
+      - name: Apply Dark Theme at First Login
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          # A theme only applies fully inside the desktop session,
+          # so this script runs there once, when you connect over RDP
+          $script = @'
+          $done = "$env:LOCALAPPDATA\Temp\dark-theme.done"
+          if (Test-Path $done) { exit }
+
+          # Wait for the desktop to be ready
+          $session = (Get-Process -Id $PID).SessionId
+          for ($i = 0; $i -lt 60; $i++) {
+            if (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session) { break }
+            Start-Sleep -Seconds 1
+          }
+          Start-Sleep -Seconds 3
+
+          # Same as choosing "Windows (dark)" in Settings > Personalization > Themes
+          $theme = "$env:windir\Resources\Themes\dark.theme"
+          if (Test-Path $theme) {
+            Start-Process $theme
+            Start-Sleep -Seconds 6
+            Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
+
+          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+          if (-not (Test-Path $key)) { New-Item $key -Force | Out-Null }
+          Set-ItemProperty $key AppsUseLightTheme 0 -Type DWord
+          Set-ItemProperty $key SystemUsesLightTheme 0 -Type DWord
+
+          # Tell running apps that the theme changed
+          Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);'
+          $result = [UIntPtr]::Zero
+          [void][Win32.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, "ImmersiveColorSet", 2, 3000, [ref]$result)
+
+          # Restart Explorer so the taskbar and Start menu pick it up
+          Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session | Stop-Process -Force
+          Start-Sleep -Seconds 4
+          if (-not (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)) { Start-Process explorer.exe }
+
+          New-Item $done -ItemType File -Force | Out-Null
+
+          # Close tray apps that still started at login (checks for 60 seconds)
+          for ($i = 0; $i -lt 12; $i++) {
+            Get-Process ServiceFabricLocalClusterManager, AzureArcSysTray -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 5
+          }
+          '@
+          Set-Content -Path "C:\persist\dark-theme.ps1" -Value $script -Encoding ascii
+
+          $user = "$env:COMPUTERNAME\runneradmin"
+          $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\persist\dark-theme.ps1"
+
+          # Run at a new logon, and also when RDP joins an existing session
+          $atLogon = New-ScheduledTaskTrigger -AtLogOn -User $user
+          $class = Get-CimClass -Namespace "ROOT\Microsoft\Windows\TaskScheduler" -ClassName "MSFT_TaskSessionStateChangeTrigger"
+          $atConnect = New-CimInstance -CimClass $class -ClientOnly -Property @{ StateChange = [uint32]3; UserId = $user; Enabled = $true }
+
+          $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive
+          Register-ScheduledTask -TaskName "ApplyDarkTheme" -Action $action -Trigger $atLogon, $atConnect -Principal $principal -Force | Out-Null
+          Write-Host "Dark theme will be applied at the first RDP login."
+
+      - name: Create Desktop Shortcuts
+        continue-on-error: true
+        run: |
+          $desktop = "C:\Users\runneradmin\Desktop"
+          New-Item -ItemType Directory -Force -Path $desktop | Out-Null
+
+          $bat = @(
+            '@echo off',
+            'title Safe Exit',
+            'color 0A',
+            'echo This will save your profile and shut down this VM.',
+            'echo Save your open work first. Browsers will be closed.',
+            'echo.',
+            'choice /C YN /M "Save and exit now"',
+            'if errorlevel 2 exit /b',
+            'echo.',
+            'echo Closing browsers...',
+            'taskkill /IM chrome.exe >nul 2>&1',
+            'taskkill /IM msedge.exe >nul 2>&1',
+            'taskkill /IM firefox.exe >nul 2>&1',
+            'timeout /t 5 /nobreak >nul',
+            'if not exist "C:\persist" mkdir "C:\persist"',
+            'echo stop> "C:\persist\STOP.txt"',
+            'if errorlevel 1 goto failed',
+            'echo Waiting for the workflow to pick up the signal...',
+            'timeout /t 10 /nobreak >nul',
+            'if exist "C:\persist\STOP.txt" goto failed',
+            'echo.',
+            'echo Signal received. Your profile is being saved.',
+            'echo Do not open any apps. RDP will disconnect by itself when done.',
+            'pause',
+            'exit /b',
+            ':failed',
+            'echo.',
+            'echo The workflow did not respond. Check the run on GitHub.',
+            'pause'
+          )
+          Set-Content -Path "$desktop\Safe Exit.bat" -Value $bat -Encoding ascii
+          Write-Host "Created: $desktop\Safe Exit.bat"
+
+          $extend = @(
+            '@echo off',
+            'title Add 30 Minutes',
+            'color 0B',
+            'choice /C YN /M "Add 30 minutes to this VM"',
+            'if errorlevel 2 exit /b',
+            'echo extend> "C:\persist\EXTEND.txt"',
+            'if errorlevel 1 goto failed',
+            'echo Waiting for the workflow...',
+            'timeout /t 10 /nobreak >nul',
+            'if exist "C:\persist\EXTEND.txt" goto failed',
+            'echo.',
+            'echo Request received. See the popup for the time left.',
+            'pause',
+            'exit /b',
+            ':failed',
+            'echo.',
+            'echo Time was not extended. The workflow did not respond.',
+            'del "C:\persist\EXTEND.txt" >nul 2>&1',
+            'pause'
+          )
+          Set-Content -Path "$desktop\Add 30 Minutes.bat" -Value $extend -Encoding ascii
+          Write-Host "Created: $desktop\Add 30 Minutes.bat"
+
+      - name: Connect Tailscale & Keep Alive
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          DURATION_MINUTES: ${{ github.event.inputs.duration_minutes }}
+        run: |
+          winget install --id Tailscale.Tailscale -e --accept-source-agreements --accept-package-agreements --silent
+          $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+          $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
+          if (-not (Test-Path $tsExe)) { $tsExe = "tailscale" }
+
+          # Accepts a normal auth key (tskey-auth-...) or an OAuth client secret (tskey-client-...)
+          $tsKey = "$env:TAILSCALE_AUTH_KEY".Trim()
+          $tsArgs = @("up", "--hostname=gh-rdp", "--accept-routes", "--accept-dns=false")
+          if ($tsKey.StartsWith("tskey-client-")) {
+            # OAuth secrets do not expire, but they need a tag
+            $tsKey = $tsKey.Split("?")[0] + "?ephemeral=true&preauthorized=true"
+            $tsArgs += "--advertise-tags=tag:gh-rdp"
+          }
+          & $tsExe @tsArgs "--auth-key=$tsKey"
+          if ($LASTEXITCODE -ne 0) { throw "Tailscale login failed. Check the TAILSCALE_AUTH_KEY secret and the tag." }
+          Start-Sleep -Seconds 5
+          $tsIp = (& $tsExe ip -4 | Select-Object -First 1).Trim()
+
+          # Cap at 300 minutes to leave time for saving the profile
+          $minutes = [Math]::Min([int]$env:DURATION_MINUTES, 300)
+
+          Write-Host "========================================"
+          $tsName = (& $tsExe status --json | ConvertFrom-Json).Self.DNSName.TrimEnd(".")
+          Write-Host "RDP computer:     $tsName"
+          if (($tsName -split "\.")[0] -ne "gh-rdp") {
+            Write-Host "::warning::Name gh-rdp was taken. Remove old gh-rdp devices in the Tailscale admin console."
+          }
+          Write-Host "RDP Tailscale IP: $tsIp"
+          Write-Host "Username:         runneradmin"
+          Write-Host "Password:         (Your RDP_PASSWORD secret)"
+          Write-Host "Duration:         $minutes minutes"
+          Write-Host "Safe exit:        Run Safe Exit.bat on the Desktop"
+          Write-Host "More time:        Run Add 30 Minutes.bat on the Desktop"
+          Write-Host "STOP signal:      New-Item C:\persist\STOP.txt -Force"
+          Write-Host "========================================"
+
+          $stopFile = "C:\persist\STOP.txt"
+          $extendFile = "C:\persist\EXTEND.txt"
+          Remove-Item $stopFile, $extendFile -Force -ErrorAction SilentlyContinue
+
+          # Show a popup in the RDP session
+          function Show-Popup($text) {
+            Write-Host $text
+            try { msg * /TIME:120 $text 2>$null } catch { }
+          }
+
+          $start = Get-Date
+          $maxDeadline = $start.AddMinutes(300)
+          $deadline = $start.AddMinutes($minutes)
+          $warned10 = $minutes -le 10
+          $warned2 = $minutes -le 2
+
+          while ((Get-Date) -lt $deadline) {
+            if (Test-Path $stopFile) {
+              Remove-Item $stopFile -Force
+              Write-Host "STOP signal detected. Saving profile..."
+              break
+            }
+
+            if (Test-Path $extendFile) {
+              Remove-Item $extendFile -Force
+              $newDeadline = $deadline.AddMinutes(30)
+              $note = "Time extended."
+              if ($newDeadline -gt $maxDeadline) {
+                $newDeadline = $maxDeadline
+                $note = "The 300 minute limit is reached, no more time can be added after this."
+              }
+              $deadline = $newDeadline
+              $left = [Math]::Round(($deadline - (Get-Date)).TotalMinutes)
+              $warned10 = $left -le 10
+              $warned2 = $left -le 2
+              Show-Popup "$note About $left minutes left."
+            }
+
+            $remaining = ($deadline - (Get-Date)).TotalMinutes
+            if ($remaining -le 2 -and -not $warned2) {
+              $warned2 = $true
+              $warned10 = $true
+              Show-Popup "2 minutes left. Save your work now, this VM is about to close."
+            } elseif ($remaining -le 10 -and -not $warned10) {
+              $warned10 = $true
+              Show-Popup "10 minutes left. Save your work, or run Add 30 Minutes.bat on the Desktop."
+            }
+            Start-Sleep -Seconds 5
+          }
+          exit 0
+
+      - name: Stage User Profile
+        if: ${{ !cancelled() && steps.unlock.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          $src = "C:\Users\runneradmin"
+          $dst = "C:\profile-backup\runneradmin"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+
+          # Close browsers so their files are not locked
+          Get-Process chrome, msedge, firefox -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
+
+          # Folders to save (add or remove as needed)
+          $folders = @(
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Pictures",
+            "AppData\Roaming",
+            "AppData\Local\Google\Chrome\User Data",
+            "AppData\Local\Microsoft\Edge\User Data"
+          )
+
+          # Cache folders to skip
+          $skip = @(
+            "Cache", "Code Cache", "GPUCache", "CacheStorage", "Temp",
+            "DawnGraphiteCache", "DawnWebCache",
+            "GrShaderCache", "ShaderCache", "Crashpad"
+          )
+
+          foreach ($f in $folders) {
+            $from = Join-Path $src $f
+            if (-not (Test-Path $from)) { continue }
+            Write-Host "Copying: $f"
+            robocopy $from (Join-Path $dst $f) /E /XJ /R:0 /W:0 /MT:16 /NFL /NDL /NP /XD $skip
+            if ($LASTEXITCODE -ge 8) { Write-Host "::warning::Some files were not copied from $f" }
+          }
+
+          # Copy extensions again without the skip list, because some
+          # extensions contain a folder named "cache" or "temp"
+          foreach ($b in "Google\Chrome", "Microsoft\Edge") {
+            $data = "AppData\Local\$b\User Data"
+            Get-ChildItem "$src\$data\*\Extensions" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+              $rel = $_.FullName.Substring($src.Length + 1)
+              robocopy $_.FullName (Join-Path $dst $rel) /MIR /XJ /R:0 /W:0 /MT:16 /NFL /NDL /NP
+              if ($LASTEXITCODE -ge 8) { Write-Host "::warning::Some extension files were not copied" }
+            }
+          }
+
+          # Show which bookmark files saved (names and sizes only)
+          foreach ($b in "Google\Chrome", "Microsoft\Edge") {
+            Get-ChildItem "$dst\AppData\Local\$b\User Data\*\*Bookmarks" -File -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "Bookmarks saved: $b\$($_.Directory.Name)\$($_.Name) ($($_.Length) bytes)" }
+          }
+          exit 0
+
+      - name: Lock Profile With Password
+        id: lock
+        if: ${{ !cancelled() && steps.unlock.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          PROFILE_PASSWORD: ${{ secrets.PROFILE_PASSWORD }}
+        run: |
+          $archive = "C:\profile-cache\profile.7z"
+          New-Item -ItemType Directory -Force -Path "C:\profile-cache" | Out-Null
+          if (Test-Path $archive) { Remove-Item $archive -Force }
+
+          # AES-256 encryption, file names are hidden too
+          Set-Location "C:\profile-backup"
+          7z a -t7z -mx=1 -mhe=on "-p$env:PROFILE_PASSWORD" $archive "runneradmin" -bso0 -bsp0
+          if ($LASTEXITCODE -gt 1) { throw "Could not encrypt the profile. Nothing will be saved." }
+
+          # Make sure the archive opens again before saving it
+          7z t $archive "-p$env:PROFILE_PASSWORD" -bso0 -bsp0
+          if ($LASTEXITCODE -ne 0) { throw "The encrypted profile is damaged. Nothing will be saved." }
+
+          $mb = [Math]::Round((Get-Item $archive).Length / 1MB, 1)
+          Write-Host "Profile encrypted: $mb MB"
+          exit 0
+
+      - name: Save User Profile (Cache)
+        if: ${{ !cancelled() && steps.lock.outcome == 'success' }}
+        timeout-minutes: 15
+        uses: actions/cache/save@v4
+        with:
+          path: C:\profile-cache
+          key: win-profile-v3-${{ github.run_id }}
+
+      # With an ephemeral auth key, logout removes this device and frees the name
+      - name: Log Out of Tailscale
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
+          if (Test-Path $tsExe) { & $tsExe logout }
+          exit 0
