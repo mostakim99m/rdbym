@@ -100,6 +100,68 @@ jobs:
           # robocopy exit codes 1-7 also mean success, so exit 0
           exit 0
 
+      # Copied extensions fail Chrome's file check, so Chrome downloads fresh ones instead
+      - name: Reinstall Chrome Extensions
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          $data = "C:\Users\runneradmin\AppData\Local\Google\Chrome\User Data"
+          $listFile = "C:\Users\runneradmin\Documents\Chrome Extensions.txt"
+
+          # Read the list. A line that starts with "-" is not installed.
+          $lines = [ordered]@{}
+          if (Test-Path $listFile) {
+            foreach ($line in Get-Content $listFile) {
+              if ($line -cmatch '^\s*-?\s*([a-p]{32})') { $lines[$Matches[1]] = $line.Trim() }
+            }
+          }
+
+          # Add Web Store extensions found in the restored profile
+          $builtIn = "ghbmnnjooekpmoecnnnilnnbdlolhkhi", "nmmhkkegccagdldgiimedpiccmgmieda"
+          $folders = @(Get-ChildItem "$data\*\Extensions\*" -Directory -ErrorAction SilentlyContinue | Where-Object Name -cmatch '^[a-p]{32}$')
+          foreach ($folder in $folders) {
+            $id = $folder.Name
+            if ($lines.Contains($id) -or $id -in $builtIn) { continue }
+            $file = Get-ChildItem "$($folder.FullName)\*\manifest.json" -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if (-not $file) { continue }
+            try { $manifest = Get-Content $file.FullName -Raw | ConvertFrom-Json -AsHashtable } catch { continue }
+            if ("$($manifest.update_url)" -notlike "*clients2.google.com/service/update2/crx*") { continue }
+
+            $name = "$($manifest.name)"
+            if ($name -match '^__MSG_(.+)__$') {
+              $key = $Matches[1]
+              $locale = "$($manifest.default_locale)"
+              try {
+                $text = Get-Content (Join-Path $file.DirectoryName "_locales/$locale/messages.json") -Raw | ConvertFrom-Json -AsHashtable
+                $found = $text.Keys | Where-Object { $_ -eq $key } | Select-Object -First 1
+                if ($found) { $name = $text[$found].message }
+              } catch { }
+            }
+            $lines[$id] = "$id  $name"
+          }
+
+          # Save the list so it can be edited in Documents
+          New-Item -ItemType Directory -Force -Path (Split-Path $listFile) | Out-Null
+          $help = "# Chrome installs these on every VM. To stop one, put - at the start of its line."
+          Set-Content -Path $listFile -Value (@($help) + @($lines.Values)) -Encoding utf8
+
+          # Tell Chrome to install them from the Web Store
+          $policy = "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist"
+          New-Item -Path $policy -Force | Out-Null
+          $n = 0
+          foreach ($id in $lines.Keys) {
+            if ($lines[$id].StartsWith("-")) { continue }
+            $n++
+            New-ItemProperty -Path $policy -Name "$n" -PropertyType String -Value "$id;https://clients2.google.com/service/update2/crx" -Force | Out-Null
+          }
+
+          # Remove the copied files. Extension settings are stored elsewhere and are kept.
+          foreach ($folder in $folders) {
+            if ($lines.Contains($folder.Name)) { Remove-Item $folder.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+          Write-Host "Chrome will install $n extension(s) when it opens."
+          exit 0
+
       - name: Dark Theme & Disable Unneeded Apps
         continue-on-error: true
         timeout-minutes: 5
